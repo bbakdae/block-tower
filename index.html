@@ -1,0 +1,476 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#11161d">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon-192.png">
+<link rel="apple-touch-icon" href="icon-192.png">
+<style>:root{padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px);color-scheme:light}body{margin:0;font-size:14px}[hidden]{display:none!important}img{max-width:100%}</style>
+<title>블록 탑</title>
+<style>
+  /* Layout: single centered game column; header with score, canvas stage, overlay for start/game over */
+  :root {
+    --bg: #eef1f4;
+    --fg: #1b2430;
+    --muted: #5d6b7a;
+    --panel: #ffffff;
+    --accent: #ff6a3d;
+    --line: #d5dce4;
+    --font-display: "Apple SD Gothic Neo", "Noto Sans KR", sans-serif;
+    --font-body: "Noto Sans KR", "Apple SD Gothic Neo", system-ui, sans-serif;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg: #11161d; --fg: #e8edf3; --muted: #93a1b0; --panel: #1b232d; --accent: #ff8559; --line: #2b3643;
+      color-scheme: dark;
+    }
+  }
+  :root[data-theme="dark"] {
+    --bg: #11161d; --fg: #e8edf3; --muted: #93a1b0; --panel: #1b232d; --accent: #ff8559; --line: #2b3643;
+    color-scheme: dark;
+  }
+  html, body { height: 100%; }
+  body {
+    background: var(--bg); color: var(--fg); font-family: var(--font-body);
+    padding-block: 12px;
+    padding-left: max(16px, env(safe-area-inset-left, 0px));
+    padding-right: max(16px, env(safe-area-inset-right, 0px));
+    -webkit-user-select: none; user-select: none; touch-action: manipulation;
+  }
+  .wrap { max-width: 420px; margin: 0 auto; display: flex; flex-direction: column; gap: 12px; }
+  header { display: flex; justify-content: space-between; align-items: flex-end; gap: 12px; }
+  h1 { font-family: var(--font-display); font-size: 1.6rem; margin: 0; letter-spacing: .01em; }
+  .scores { display: flex; gap: 18px; font-variant-numeric: tabular-nums; }
+  .scores div { text-align: right; }
+  .scores small { display: block; color: var(--muted); font-size: .7rem; letter-spacing: .08em; }
+  .scores b { font-family: var(--font-display); font-size: 1.5rem; font-weight: 400; }
+  .stage { position: relative; border-radius: 14px; overflow: hidden; background: var(--panel); border: 1px solid var(--line); }
+  canvas { display: block; width: 100%; height: auto; max-width: 100%; aspect-ratio: 360 / 560; touch-action: manipulation; }
+  #overlay {
+    position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center;
+    gap: 10px; text-align: center; padding: 24px; pointer-events: none;
+  }
+  #overlay[hidden] { display: none; }
+  #overlay h2 { font-family: var(--font-display); font-weight: 400; font-size: 2rem; margin: 0; }
+  #overlay p { margin: 0; color: var(--muted); font-size: .95rem; line-height: 1.5; }
+  #overlay .cta {
+    margin-top: 8px; padding: 10px 22px; border-radius: 999px; background: var(--accent); color: #fff;
+    font-weight: 700; font-size: 1rem;
+  }
+  footer { color: var(--muted); font-size: .8rem; text-align: center; }
+  @media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } }
+</style>
+
+</head>
+<body>
+<main class="wrap">
+  <header>
+    <h1>블록 탑</h1>
+    <div class="scores">
+      <div><small>점수</small><b id="score">0</b></div>
+      <div><small>최고</small><b id="best">0</b></div>
+    </div>
+  </header>
+  <div class="stage" id="stage">
+    <canvas id="c" width="360" height="560" aria-label="블록 쌓기 게임 화면"></canvas>
+    <div id="overlay">
+      <h2 id="ovTitle">블록 탑</h2>
+      <p id="ovText">블록을 정확히 쌓아 올리세요.<br>아래 링이 모일 때 탭하면 캐릭터가 웃고 막대가 길어져요. 놓치면 캐릭터만 떨어져요.<br>30층마다 속도가 늦춰지고, 막대 위 아이템이 나와요.</p>
+      <div class="cta" id="ovCta">탭해서 시작</div>
+    </div>
+  </div>
+  <footer>화면 어디든 탭하거나 스페이스바를 누르세요</footer>
+</main>
+
+<script>
+(function () {
+  var cv = document.getElementById('c'), ctx = cv.getContext('2d');
+  var W = 360, H = 560, BH = 28, BASE_Y = H - 80, START_W = 200;
+  var elScore = document.getElementById('score'), elBest = document.getElementById('best');
+  var overlay = document.getElementById('overlay'), ovTitle = document.getElementById('ovTitle');
+  var ovText = document.getElementById('ovText'), ovCta = document.getElementById('ovCta');
+
+  var best = 0;
+  try { best = parseInt(localStorage.getItem('blocktower-best') || '0', 10) || 0; } catch (e) {}
+  elBest.textContent = best;
+
+  var blocks, cur, pieces, state, cam, camTarget, perfectStreak, flash;
+  var particles = [], shake = 0, pop = 0, ac = null;
+  var sparks = [], lastRider = null;
+  // rhythm: a beat every BEAT ms; tapping within HIT_MS of a beat is "on beat"
+  var BEAT = 600, HIT_MS = 140, beatStart = performance.now(), lastBeat = -1, pulse = 0;
+  var lives = 3, bonus = 0, rhythmStreak = 0, dancer = null, fellOff = false;
+  // pacing: speed climbs within each 30-floor stretch, then eases off at the next one, so long runs stay playable
+  var slowLeft = 0, shield = false, nextItemAt = 10;
+  var ITEMS = {
+    wide: { g: '🍀', txt: '폭 넓어짐!' },
+    slow: { g: '🐢', txt: '느려짐!' },
+    shield: { g: '🛡️', txt: '보호막!' }
+  };
+  function speedFor(n) {
+    var tier = Math.floor(n / 30), ph = n % 30;
+    var s = 2.8 + Math.min(tier, 6) * 0.5 + (ph / 30) * 1.6;
+    if (slowLeft > 0) { s *= 0.6; slowLeft--; }
+    return s;
+  }
+  function beatPhase(t) { return (((t - beatStart) % BEAT) + BEAT) % BEAT; }
+  function beatDist(t) { var p = beatPhase(t); return Math.min(p, BEAT - p); }
+  var GLYPHS = ['✨', '💖', '⭐', '💫'];
+  function poof(x, y) {
+    for (var k = 0; k < 7; k++) {
+      var a = (k / 7) * Math.PI * 2;
+      sparks.push({ x: x, y: y, vx: Math.cos(a) * 2.6, vy: Math.sin(a) * 2.6 - 1, life: 1, g: GLYPHS[k % GLYPHS.length], s: 14 + Math.random() * 6 });
+    }
+    sparks.push({ x: x, y: y - 14, vx: 0, vy: -1.1, life: 1.3, g: '뿅!', s: 18, text: true });
+    beep(900 + Math.random() * 300, 0.1);
+  }
+  var ANIMALS = ['🐱','🐶','🐰','🐻','🐼','🐸','🐥','🦊','🐷','🐵','🐯','🐨','🧑','👧','👦','🧓'];
+  function beep(f, d) {
+    try {
+      if (!ac) ac = new (window.AudioContext || window.webkitAudioContext)();
+      if (ac.state === 'suspended') ac.resume();
+      var o = ac.createOscillator(), g = ac.createGain();
+      o.type = 'triangle'; o.frequency.value = f;
+      g.gain.setValueAtTime(0.08, ac.currentTime);
+      g.gain.exponentialRampToValueAtTime(0.001, ac.currentTime + d);
+      o.connect(g); g.connect(ac.destination); o.start(); o.stop(ac.currentTime + d);
+    } catch (e) {}
+  }
+  function vib(ms) { try { if (navigator.vibrate) navigator.vibrate(ms); } catch (e) {} }
+  function burst(x, y, w, i, n) {
+    for (var k = 0; k < n; k++) {
+      particles.push({ x: x + Math.random() * w, y: y + BH / 2, vx: (Math.random() - 0.5) * 7, vy: -Math.random() * 6 - 1, life: 1, i: i });
+    }
+  }
+
+  function css(name) { return getComputedStyle(document.documentElement).getPropertyValue(name).trim(); }
+  function color(i) { return 'hsl(' + ((i * 13 + 205) % 360) + ',62%,58%)'; }
+
+  function reset() {
+    blocks = [{ x: (W - START_W) / 2, w: START_W }];
+    pieces = []; particles = []; sparks = []; cam = 0; camTarget = 0; perfectStreak = 0; flash = 0; shake = 0; pop = 0;
+    lives = 3; bonus = 0; rhythmStreak = 0; dancer = null; fellOff = false;
+    slowLeft = 0; shield = false; nextItemAt = 10;
+    spawn();
+    elScore.textContent = '0';
+  }
+  function spawn() {
+    var top = blocks[blocks.length - 1];
+    var n = blocks.length;
+    var dir = n % 2 ? 1 : -1;
+    var item = null;
+    if (n > 0 && n % 30 === 0) {
+      // every 30 floors one random item rides in on the bar
+      var kinds = ['wide', 'slow', 'shield'];
+      item = { t: kinds[Math.floor(Math.random() * kinds.length)], f: 0.35 + Math.random() * 0.3 };
+    }
+    cur = { w: top.w, x: dir > 0 ? -top.w : W, dir: dir, speed: speedFor(n), item: item, e: ANIMALS[Math.floor(Math.random() * ANIMALS.length)] };
+  }
+  function showOverlay(title, text, cta) {
+    ovTitle.textContent = title; ovText.innerHTML = text; ovCta.textContent = cta; overlay.hidden = false;
+  }
+
+  function tap() {
+    if (state === 'idle' || state === 'over') {
+      if (state === 'over' && performance.now() - overAt < 450) return;
+      reset(); state = 'play'; overlay.hidden = true;
+      beatStart = performance.now() + 400; lastBeat = -1; return;
+    }
+    var top = blocks[blocks.length - 1];
+    lastRider = cur.e;
+    var left = Math.max(cur.x, top.x), right = Math.min(cur.x + cur.w, top.x + top.w);
+    var overlap = right - left;
+    if (overlap <= 0 && shield) {
+      shield = false; shake = 6; beep(500, 0.15);
+      sparks.push({ x: W / 2, y: BASE_Y - blocks.length * BH - 50, vx: 0, vy: -1, life: 1.3, g: '방어!', s: 20, text: true });
+      cur.x = cur.dir > 0 ? -cur.w : W; return;
+    }
+    if (overlap <= 0) {
+      pieces.push({ x: cur.x, y: BASE_Y - blocks.length * BH, w: cur.w, vy: 0, i: blocks.length });
+      shake = 14; vib(60); beep(120, 0.3);
+      burst(cur.x, BASE_Y - blocks.length * BH, cur.w, blocks.length, 30);
+      end(); return;
+    }
+    var diff = cur.x - top.x;
+    if (Math.abs(diff) < 5) {
+      perfectStreak++; flash = 1; pop = 1; shake = 6;
+      var nw = top.w, nx = top.x;
+      if (perfectStreak >= 3 && nw < START_W) {
+        var add = Math.min(14, START_W - nw);
+        nw += add; nx = Math.max(0, Math.min(W - nw, nx - add / 2));
+      }
+      blocks.push({ x: nx, w: nw });
+      burst(nx, BASE_Y - (blocks.length - 1) * BH, nw, blocks.length, 24);
+      beep(440 + perfectStreak * 70, 0.12); vib(15);
+    } else {
+      perfectStreak = 0;
+      if (cur.x < top.x) {
+        pieces.push({ x: cur.x, y: BASE_Y - blocks.length * BH, w: top.x - cur.x, vy: 0, i: blocks.length });
+      } else {
+        pieces.push({ x: top.x + top.w, y: BASE_Y - blocks.length * BH, w: cur.x + cur.w - (top.x + top.w), vy: 0, i: blocks.length });
+      }
+      blocks.push({ x: left, w: Math.max(overlap, 14) });
+      pop = 1; burst(left, BASE_Y - (blocks.length - 1) * BH, overlap, blocks.length, 8);
+      beep(300 + blocks.length * 6, 0.08);
+    }
+    if (cur.item) {
+      var ix = cur.x + cur.w * cur.item.f, ay = BASE_Y - (blocks.length - 1) * BH;
+      if (ix >= left && ix <= right) {
+        var itype = cur.item.t, lb = blocks[blocks.length - 1];
+        if (itype === 'wide') {
+          var ad = Math.min(40, START_W - lb.w);
+          lb.w += ad; lb.x = Math.max(0, Math.min(W - lb.w, lb.x - ad / 2));
+        } else if (itype === 'slow') {
+          slowLeft = 8;
+        } else {
+          shield = true;
+        }
+        sparks.push({ x: ix, y: ay - 44, vx: 0, vy: -1.2, life: 1.4, g: ITEMS[itype].txt, s: 17, text: true });
+        for (var ig = 0; ig < 4; ig++) sparks.push({ x: ix, y: ay, vx: (ig - 1.5) * 1.6, vy: -2, life: 1, g: '✨', s: 16 });
+        beep(784, 0.12); setTimeout(function () { beep(988, 0.12); }, 90);
+      }
+    }
+    var hit = beatDist(performance.now()) <= HIT_MS;
+    var rb = blocks[blocks.length - 1];
+    var rx = Math.max(rb.x + 14, Math.min(rb.x + rb.w - 14, cur.x + cur.w / 2));
+    var ry = BASE_Y - (blocks.length - 1) * BH;
+    if (hit) {
+      rhythmStreak++;
+      // on-beat bonus: the bar grows more when it is short and when the combo is long, less when it is already wide
+      var gb = blocks[blocks.length - 1];
+      var gdef = Math.max(0, (START_W - gb.w) / START_W);
+      var gadd = Math.min(START_W - gb.w, (3 + 9 * gdef) * (1 + 0.3 * Math.min(rhythmStreak - 1, 6)));
+      if (gadd < 0.5) gadd = 0;
+      gb.w += gadd; gb.x = Math.max(0, Math.min(W - gb.w, gb.x - gadd / 2));
+      dancer ={ e: cur.e, x: rx, idx: blocks.length - 1 };
+      sparks.push({ x: rx, y: ry - 52, vx: 0, vy: -1.2, life: 1.2, g: gadd > 0 ? '좋아! +' + Math.round(gadd) : '좋아!', s: 16, text: true });
+      beep(660 + Math.min(rhythmStreak, 8) * 40, 0.1);
+    } else {
+      rhythmStreak = 0; shake = 5; vib(25); beep(180, 0.18);
+      pieces.push({ x: rx - 10, y: ry - 24, w: 20, vy: -7, i: blocks.length - 1, e: cur.e, rot: 0, vr: (Math.random() - 0.5) * 0.4, nor: true });
+      sparks.push({ x: rx, y: ry - 52, vx: 0, vy: -1, life: 1.2, g: '으악!', s: 16, text: true });
+    }
+    var score = blocks.length - 1 + bonus;
+    elScore.textContent = score;
+    var floors = blocks.length - 1;
+    if (floors > 0 && floors % 30 === 0) {
+      var mb = blocks[blocks.length - 1];
+      shake = 4; pop = 1;
+      sparks.push({ x: W / 2, y: BASE_Y - floors * BH - 70, vx: 0, vy: -0.8, life: 1.7, g: floors + '층 돌파!', s: 26, text: true });
+      burst(mb.x, BASE_Y - floors * BH, mb.w, blocks.length, 30);
+      beep(523, 0.1); setTimeout(function () { beep(659, 0.1); }, 110); setTimeout(function () { beep(784, 0.16); }, 220);
+    }
+    camTarget = Math.max(0, (blocks.length - 6) * BH);
+    spawn();
+  }
+
+  var overAt = 0;
+  function end() {
+    state = 'over'; overAt = performance.now();
+    var score = blocks.length - 1 + bonus;
+    var newBest = score > best;
+    if (newBest) {
+      best = score; elBest.textContent = best;
+      try { localStorage.setItem('blocktower-best', String(best)); } catch (e) {}
+    }
+    showOverlay(newBest && score > 0 ? '신기록!' : (fellOff ? '추락!' : '게임 오버'),
+      score + '층까지 쌓았어요.' + (newBest && score > 0 ? '' : '<br>최고 기록은 ' + best + '층이에요.'), '탭해서 다시 시작');
+  }
+
+  var last = performance.now();
+  function frame(now) {
+    var dt = Math.min((now - last) / 16.667, 3); last = now;
+    if (state === 'play') {
+      cur.x += cur.dir * cur.speed * dt;
+      if (cur.x + cur.w > W + 40) cur.dir = -1;
+      if (cur.x < -40) cur.dir = 1;
+    } else if (state === 'idle') {
+      cur.x += cur.dir * 2 * dt;
+      if (cur.x + cur.w > W) cur.dir = -1;
+      if (cur.x < 0) cur.dir = 1;
+    }
+    cam += (camTarget - cam) * Math.min(0.12 * dt, 1);
+    for (var p = pieces.length - 1; p >= 0; p--) {
+      pieces[p].vy += 0.7 * dt; pieces[p].y += pieces[p].vy * dt;
+      pieces[p].rot = (pieces[p].rot || 0) + (pieces[p].vr || 0) * dt;
+      pieces[p].t = (pieces[p].t || 0) + dt;
+      if (pieces[p].e && pieces[p].t > 30) {
+        poof(pieces[p].x + pieces[p].w / 2, pieces[p].y);
+        pieces.splice(p, 1); continue;
+      }
+      if (pieces[p].y - cam > H + 60) pieces.splice(p, 1);
+    }
+    flash = Math.max(0, flash - 0.04 * dt);
+    var bi = Math.floor((now - beatStart) / BEAT);
+    if (bi !== lastBeat) {
+      lastBeat = bi; pulse = 1;
+      if (state === 'play' && bi >= 0) beep(bi % 4 === 0 ? 330 : 220, 0.04);
+    }
+    pulse = Math.max(0, pulse - 0.06 * dt);
+    pop = Math.max(0, pop - 0.07 * dt);
+    for (var s2 = sparks.length - 1; s2 >= 0; s2--) {
+      var sp = sparks[s2];
+      sp.x += sp.vx * dt; sp.y += sp.vy * dt; sp.vx *= 0.96; sp.life -= 0.03 * dt;
+      if (sp.life <= 0) sparks.splice(s2, 1);
+    }
+    shake = Math.max(0, shake - 0.6 * dt);
+    for (var q2 = particles.length - 1; q2 >= 0; q2--) {
+      var pt = particles[q2];
+      pt.x += pt.vx * dt; pt.y += pt.vy * dt; pt.vy += 0.35 * dt; pt.life -= 0.025 * dt;
+      if (pt.life <= 0) particles.splice(q2, 1);
+    }
+    draw();
+    requestAnimationFrame(frame);
+  }
+
+  function rect(x, y, w, h, fill) { ctx.fillStyle = fill; ctx.fillRect(x, y, w, h); }
+
+  function draw() {
+    var panel = css('--panel'), line = css('--line'), muted = css('--muted');
+    ctx.clearRect(0, 0, W, H);
+    ctx.save();
+    if (shake > 0) ctx.translate((Math.random() - 0.5) * shake, (Math.random() - 0.5) * shake);
+    rect(-20, -20, W + 40, H + 40, panel);
+    var hue = (blocks.length * 13 + 205) % 360;
+    var grad = ctx.createLinearGradient(0, 0, 0, H);
+    grad.addColorStop(0, 'hsla(' + hue + ',75%,60%,0.28)');
+    grad.addColorStop(1, 'hsla(' + hue + ',75%,60%,0)');
+    ctx.fillStyle = grad; ctx.fillRect(-20, -20, W + 40, H + 40);
+    // height guide lines every 5 floors
+    ctx.strokeStyle = line; ctx.lineWidth = 1; ctx.fillStyle = muted; ctx.font = '11px sans-serif';
+    for (var f = 5; f < blocks.length + 12; f += 5) {
+      var gy = BASE_Y - f * BH + cam + BH;
+      if (gy < 0 || gy > H) continue;
+      ctx.beginPath(); ctx.moveTo(0, gy); ctx.lineTo(W, gy); ctx.stroke();
+      ctx.fillText(f + '층', 8, gy - 4);
+    }
+    // ground
+    rect(0, BASE_Y + BH + cam, W, H, line);
+    // placed blocks
+    for (var i = 0; i < blocks.length; i++) {
+      var b = blocks[i], y = BASE_Y - i * BH + cam;
+      if (y > H || y < -BH) continue;
+      if (i === blocks.length - 1 && pop > 0) {
+        rect(b.x - pop * 5, y + pop * 3, b.w + pop * 10, BH - 2 - pop * 3, color(i));
+      } else {
+        rect(b.x, y, b.w, BH - 2, color(i));
+      }
+    }
+    // falling pieces
+    for (var k = 0; k < pieces.length; k++) {
+      var q = pieces[k];
+      if (!q.nor) { ctx.globalAlpha = 0.85; rect(q.x, q.y + cam, q.w, BH - 2, color(q.i)); ctx.globalAlpha = 1; }
+      if (q.w >= 6) {
+        if (!q.e) { q.e = lastRider || ANIMALS[Math.floor(Math.random() * ANIMALS.length)]; q.rot = 0; q.vr = (Math.random() - 0.5) * 0.25; }
+        var es = Math.max(22, Math.min(44, q.w * 0.6 + 14));
+        if (q.t > 20) es *= Math.max(0.3, 1 - (q.t - 20) / 14);
+        ctx.save();
+        ctx.translate(q.x + q.w / 2, q.y + cam - es * 0.4);
+        ctx.rotate(q.rot || 0);
+        ctx.font = es + 'px sans-serif'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+        ctx.fillText(q.e, 0, 0);
+        ctx.restore();
+      }
+    }
+    // moving block
+    if (state !== 'over') {
+      var cy = BASE_Y - blocks.length * BH + cam;
+      for (var tr = 3; tr >= 1; tr--) {
+        ctx.globalAlpha = 0.12 * (4 - tr);
+        rect(cur.x - cur.dir * cur.speed * tr * 2.2, cy, cur.w, BH - 2, color(blocks.length));
+      }
+      ctx.globalAlpha = 1;
+      rect(cur.x, cy, cur.w, BH - 2, color(blocks.length));
+      // rider: the character that rides in on the bar, hops along, and falls if the bar gets cut
+      var rs = Math.max(28, Math.min(42, cur.w * 0.3 + 12));
+      var hop = Math.abs(Math.sin(beatPhase(performance.now()) / BEAT * Math.PI)) * 7;
+      ctx.save();
+      ctx.translate(cur.x + cur.w / 2, cy - rs * 0.45 - hop);
+      ctx.rotate(cur.dir * 0.12);
+      ctx.font = rs + 'px sans-serif'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+      ctx.fillText(cur.e, 0, 0);
+      ctx.restore();
+      if (cur.item) {
+        var gx = cur.x + cur.w * cur.item.f, gy = cy + (BH - 2) / 2 + Math.sin(performance.now() * 0.008) * 1.5;
+        ctx.fillStyle = 'rgba(255,255,255,0.92)';
+        ctx.beginPath(); ctx.arc(gx, gy, 12, 0, Math.PI * 2); ctx.fill();
+        ctx.font = '16px sans-serif'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+        ctx.fillText(ITEMS[cur.item.t].g, gx, gy + 1);
+      }
+    }
+    // dancer: the rider that landed on the beat stays on the tower, smiling and bouncing
+    if (dancer && state === 'play' && dancer.idx === blocks.length - 1) {
+      var tb = blocks[dancer.idx], dy = BASE_Y - dancer.idx * BH + cam;
+      var dx = Math.max(tb.x + 14, Math.min(tb.x + tb.w - 14, dancer.x));
+      var dh = Math.abs(Math.sin(beatPhase(performance.now()) / BEAT * Math.PI)) * 8;
+      ctx.save();
+      ctx.translate(dx, dy - 16 - dh);
+      ctx.rotate(Math.sin(performance.now() * 0.012) * 0.2);
+      ctx.font = '30px sans-serif'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+      ctx.fillText(dancer.e, 0, 0);
+      ctx.restore();
+      ctx.font = '16px sans-serif'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+      ctx.fillText('😄', dx + 18, dy - 38 - dh);
+      ctx.textAlign = 'start'; ctx.textBaseline = 'alphabetic';
+    }
+    // particles
+    for (var pi = 0; pi < particles.length; pi++) {
+      var pp = particles[pi];
+      ctx.globalAlpha = Math.max(0, pp.life); rect(pp.x, pp.y + cam, 5, 5, color(pp.i));
+    }
+    ctx.globalAlpha = 1;
+    // poof sparkles
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    for (var si = 0; si < sparks.length; si++) {
+      var sk = sparks[si];
+      ctx.globalAlpha = Math.max(0, Math.min(1, sk.life));
+      ctx.font = (sk.text ? '700 ' : '') + sk.s + 'px sans-serif';
+      ctx.fillStyle = sk.text ? css('--accent') : '#000';
+      ctx.fillText(sk.g, sk.x, sk.y + cam);
+    }
+    ctx.globalAlpha = 1; ctx.textAlign = 'start'; ctx.textBaseline = 'alphabetic';
+    // perfect flash
+    if (flash > 0) {
+      var t = blocks[blocks.length - 1], ty = BASE_Y - (blocks.length - 1) * BH + cam;
+      ctx.globalAlpha = flash * 0.7; rect(t.x, ty, t.w, BH - 2, '#ffffff'); ctx.globalAlpha = 1;
+      ctx.fillStyle = css('--accent'); ctx.font = '700 16px sans-serif'; ctx.textAlign = 'center';
+      ctx.fillText(perfectStreak > 1 ? '퍼펙트 x' + perfectStreak : '퍼펙트!', W / 2, ty - 10);
+      ctx.textAlign = 'start';
+    }
+    // HUD: hearts, rhythm streak, and the beat ring (tap when the ring meets the dot)
+    ctx.textAlign = 'left'; ctx.textBaseline = 'middle'; ctx.font = '18px sans-serif'; ctx.fillStyle = '#000';
+    ctx.fillStyle = css('--fg');
+    var hx = 10;
+    if (shield) { ctx.fillText('🛡️', hx, 22); hx = 36; }
+    if (slowLeft > 0) ctx.fillText('🐢×' + slowLeft, hx, 22);
+    if (rhythmStreak > 1) {
+      ctx.fillStyle = css('--accent'); ctx.font = '700 14px sans-serif'; ctx.textAlign = 'right';
+      ctx.fillText('리듬 x' + rhythmStreak, W - 10, 22);
+    }
+    var ph = beatPhase(performance.now()) / BEAT, bx = W / 2, by = H - 30;
+    ctx.strokeStyle = css('--accent'); ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.arc(bx, by, 12 + 30 * (1 - ph), 0, Math.PI * 2); ctx.stroke();
+    ctx.fillStyle = css('--accent');
+    ctx.beginPath(); ctx.arc(bx, by, 10 + pulse * 6, 0, Math.PI * 2); ctx.fill();
+    ctx.textAlign = 'start'; ctx.textBaseline = 'alphabetic';
+    ctx.restore();
+  }
+
+  document.getElementById('stage').addEventListener('pointerdown', function (e) { e.preventDefault(); tap(); });
+  window.addEventListener('keydown', function (e) {
+    if (e.code === 'Space' || e.key === ' ') { e.preventDefault(); tap(); }
+  });
+
+  state = 'idle';
+  reset();
+  // start screen shows a small sample tower so the first view already looks like the game
+  for (var s = 0; s < 5; s++) blocks.push({ x: (W - (START_W - s * 14)) / 2, w: START_W - s * 14 });
+  camTarget = 0; spawn();
+  requestAnimationFrame(frame);
+})();
+</script>
+<script>if("serviceWorker" in navigator){navigator.serviceWorker.register("sw.js").catch(function(){});}</script>
+</body>
+</html>
